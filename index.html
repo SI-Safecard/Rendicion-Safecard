@@ -201,6 +201,28 @@ async function archivoAJpegSiHaceFalta(file){
   }
 }
 
+// Reduce cada foto (máx. 1600 px por lado, JPEG 72 %) antes de subirla. Las fotos de celular pesan
+// 4-12 MB; sin esto el envío superaba lo que Apps Script alcanza a procesar y el correo no salía.
+async function comprimirImagen(file, maxDim, calidad){
+  maxDim = maxDim || 1600; calidad = calidad || 0.72;
+  let url = null;
+  try{
+    url = URL.createObjectURL(file);
+    const img = await new Promise((res, rej)=>{ const i = new Image(); i.onload=()=>res(i); i.onerror=rej; i.src=url; });
+    const esc = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth*esc)), hh = Math.max(1, Math.round(img.naturalHeight*esc));
+    const c = document.createElement('canvas'); c.width = w; c.height = hh;
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0,0,w,hh); ctx.drawImage(img,0,0,w,hh);
+    const dataUrl = c.toDataURL('image/jpeg', calidad);
+    return { base64: dataUrl.split(',')[1], mime: 'image/jpeg' };
+  }catch(e){
+    console.warn('No se pudo comprimir la foto, se usa el original:', e);
+    return null;
+  }finally{
+    if(url) URL.revokeObjectURL(url);
+  }
+}
+
 function agregarBoletaVacia(){
   const b = { id: nextId++, uid: nuevoUid(), datos: nuevoDatosVacios() };
   boletas.push(b);
@@ -218,16 +240,20 @@ document.getElementById('fileFotosCierre').addEventListener('change', async func
     if(files.length>1) setMsg(`Procesando foto ${i+1} de ${files.length}…`,'info');
     try{
       const usable = await archivoAJpegSiHaceFalta(file);
-      await new Promise(resolve=>{
-        const reader = new FileReader();
-        reader.onload = function(){
-          fotosCierre.push({ base64: reader.result.split(',')[1], mime: usable.type || 'image/jpeg' });
-          exitos++;
-          resolve();
-        };
-        reader.onerror = resolve;
-        reader.readAsDataURL(usable);
-      });
+      const comp = await comprimirImagen(usable);
+      if(comp){ fotosCierre.push(comp); exitos++; }
+      else{
+        await new Promise(resolve=>{
+          const reader = new FileReader();
+          reader.onload = function(){
+            fotosCierre.push({ base64: reader.result.split(',')[1], mime: usable.type || 'image/jpeg' });
+            exitos++;
+            resolve();
+          };
+          reader.onerror = resolve;
+          reader.readAsDataURL(usable);
+        });
+      }
     }catch(e){ console.warn('foto '+(i+1)+' falló', e); }
   }
   renderFotosCierre();
@@ -485,12 +511,25 @@ async function enviarCorreoFinal(){
   const payload = { accion:'enviarCorreo', responsable, periodo: document.getElementById('periodoCierre').value || hoy.slice(0,7), proyecto: document.getElementById('proyecto').value.trim(), fotos: fotosCierre.map(f=>({data:f.base64, mimeType:f.mime})) };
   const r = await postConReintento(payload);
 
+  // Si el servidor no respondió, NO se da por enviado: se consulta si las boletas siguen pendientes.
+  if(r.ok && r.sinConfirmar){
+    setMsg('El servidor no respondió; verificando si el correo salió…','info');
+    await new Promise(res=>setTimeout(res, 4000));
+    const v = await postConReintento({ accion:'obtenerPendientes', responsable, periodo: payload.periodo });
+    const salio = !!(v.ok && !v.sinConfirmar && v.data && Array.isArray(v.data.filas) && v.data.filas.length===0);
+    if(!salio){
+      setMsg('⚠️ No se pudo confirmar que el correo haya salido: las boletas siguen pendientes. Tus fotos siguen cargadas; vuelve a presionar "Enviar correo de cierre".','err');
+      btn.disabled = false; btn.textContent = orig;
+      return;
+    }
+  }
+
   if(!r.ok){
     setMsg('No se pudo enviar el correo: '+r.error,'err');
   }else{
     const cantidad = pendientesCache.filas.length;
     const totalMonto = pendientesCache.filas.reduce((s,f)=>s+(Number(f.monto)||0),0);
-    setMsg(r.sinConfirmar ? '✅ Enviado (sin confirmación del servidor).' : ('✅ Correo de cierre enviado con '+cantidad+' boleta(s).'), 'ok');
+    setMsg('✅ Correo de cierre enviado con '+cantidad+' boleta(s).'+((r.data && r.data.warn)?(' '+r.data.warn):''), 'ok');
     historialCierres.push({ fecha: new Date(), cantidad, monto: totalMonto });
     renderHistorialCierres();
     fotosCierre = [];
